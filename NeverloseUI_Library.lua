@@ -3854,7 +3854,7 @@ do
 	Compat.SourceCache = {};
 	Compat.ConstantMap = {};
 	Compat.Listeners = {};
-	Compat.CoreIds = { "loadstring", "environment", "http" };
+	Compat.CoreIds = {};
 	Compat.ScanBudget = 400;
 	Compat.Reported = nil;
 	local Mechanisms = {};
@@ -3938,6 +3938,7 @@ do
 	Define({
 		Id = "loadstring",
 		Label = "Loadstring",
+		Loader = true,
 		Names = { "loadstring" },
 		Probe = function()
 			local Load = Callable("loadstring");
@@ -3954,6 +3955,7 @@ do
 	Define({
 		Id = "environment",
 		Label = "Environment",
+		Loader = true,
 		Names = { "getgenv" },
 		Probe = function()
 			local Get = Callable("getgenv");
@@ -3977,6 +3979,7 @@ do
 	Define({
 		Id = "http",
 		Label = "HTTP",
+		Loader = true,
 		Names = { "HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync", "request(", "http_request", "syn.request", "http.request", "fluxus.request", "RequestAsync" },
 		Probe = function()
 			if AnyCallable({ "request", "http_request", "syn.request", "http.request", "fluxus.request" }) then
@@ -4321,7 +4324,7 @@ do
 	end;
 	for _, Mech in ipairs(Mechanisms) do
 		Mech.Patterns = {};
-		for _, Name in ipairs(Mech.Names or {}) do
+		for _, Name in ipairs(Mech.Loader and {} or Mech.Names or {}) do
 			local Weak = string.sub(Name, -1) == "(";
 			local Bare = Weak and string.sub(Name, 1, -2) or Name;
 			if Weak then
@@ -4496,7 +4499,7 @@ do
 		Texts = type(Texts) == "table" and Texts or {};
 		local Required = {};
 		local function Add(Id, Origin)
-			if Id and not Required[Id] then
+			if Id and not Required[Id] and not (Compat.ById[Id] and Compat.ById[Id].Loader) then
 				Required[Id] = Origin;
 			end;
 		end;
@@ -4593,7 +4596,11 @@ do
 		local Base, Sentence;
 		if Status == "Compatible" then
 			Base = tostring(Texts.Supported or "Your executor seems to support this script.");
-			Sentence = Fill(Texts.FunctionsPassed, "All %d required functions passed the safe test: %s.", Total, Describe(Names));
+			if Total == 0 then
+				Sentence = tostring(Texts.FunctionsNone or "No extra executor functions were detected for this script.");
+			else
+				Sentence = Fill(Texts.FunctionsPassed, "All %d required functions passed the safe test: %s.", Total, Describe(Names));
+			end;
 		elseif Status == "Partial" then
 			Base = tostring(Texts.Partial or "Your executor may only partly support this script.");
 			Sentence = Fill(Texts.FunctionsMissing, "Unavailable functions: %s.", Describe(Failed));
@@ -13596,7 +13603,7 @@ function NeverloseUI:CreateWindow(Config)
 					PaintExecutor(StatusColors.Incompatible, tostring(ExecutorTexts.Unsupported or "Your executor may not support this script."));
 					return;
 				end;
-				if Report and Report.Total > 0 then
+				if Report then
 					PaintExecutor(StatusColors[Report.Status] or NeverloseUI.AccentColor, Report.Text);
 					return;
 				end;
@@ -13715,11 +13722,6 @@ function NeverloseUI:CreateWindow(Config)
 				Padding.PaddingBottom = UDim.new(0, 12);
 				Padding.PaddingLeft = UDim.new(0, 12);
 				Padding.PaddingRight = UDim.new(0, 12);
-				local function AttachStats()
-					if Page == UiPage and NeverloseUI.Logging and NeverloseUI.Logging.CreateStatsCard then
-						pcall(NeverloseUI.Logging.CreateStatsCard, Scroll, 1000000);
-					end;
-				end;
 				if type(Populate) == "function" then
 					local Done, Failure = xpcall(Populate, function(Message)
 						if debug and debug.traceback then
@@ -13731,13 +13733,11 @@ function NeverloseUI:CreateWindow(Config)
 						NeverloseUI.Diagnostics.Report("Runtime", "Dashboard module render", Failure);
 						pcall(Dash.Fallback, Scroll, "Runtime", Failure);
 					end;
-					AttachStats();
 					return;
 				end;
 				if type(Entries) ~= "table" or #Entries <= 0 then
 					local Empty = MakeText(Scroll, EmptyText, 13, false, 0.250);
 					Empty.Size = UDim2.new(1, 0, 0, 26);
-					AttachStats();
 					return;
 				end;
 				for Index, Entry in ipairs(Entries) do
@@ -13772,7 +13772,6 @@ function NeverloseUI:CreateWindow(Config)
 						Desc.LayoutOrder = 3;
 					end;
 				end;
-				AttachStats();
 			end;
 			function Dash.Fallback(Scroll, Kind, Message)
 				local Info = NeverloseUI.Diagnostics.Kinds[Kind] or NeverloseUI.Diagnostics.Kinds.Runtime;
@@ -13884,7 +13883,7 @@ function NeverloseUI:CreateWindow(Config)
 					UiEntries = Data.NormalizeChangelog(ScriptPayload, "UI");
 				end;
 				BuildChangelog(ScriptPage, ScriptEntries, tostring(Config.EmptyScriptChangelog or "No script changelog."));
-				if UiSource ~= nil or Data.HasKind(ScriptPayload, "UI") or Config.DashboardApi == false then
+				if UiSource ~= nil or Data.HasKind(ScriptPayload, "UI") or Config.UIChangelogApi == false or Config.DashboardApi == false then
 					BuildChangelog(UiPage, UiEntries, tostring(Config.EmptyUIChangelog or "No UI changelog."));
 				else
 					Dash.Build();
@@ -13896,7 +13895,7 @@ function NeverloseUI:CreateWindow(Config)
 					ChangelogRemote = true;
 				end;
 			end;
-			if Config.DashboardApi ~= false and Config.UIChangelog == nil and Config.UiChangelog == nil then
+			if Config.UIChangelogApi ~= false and Config.DashboardApi ~= false and Config.UIChangelog == nil and Config.UiChangelog == nil then
 				ChangelogRemote = true;
 			end;
 			if ChangelogRemote then
@@ -20238,7 +20237,6 @@ function NeverloseUI:CreateLogger()
 		NeverloseUI:RecordExecution();
 	end);
 	Logging.RefreshStats();
-	Logging.SetStatsSource(NeverloseUI.StatsUrl, 120);
 	return CaseInsensitive(Logging)
 end;
 function NeverloseUI:CreateIndicator()
@@ -21695,12 +21693,6 @@ function NeverloseUI:BuildExtendedSettings(Window)
 	end);
 	Guard(function()
 		local Sec = Section("Utilities", "lucide:wrench");
-		Sec:AddLabel("Execution Stats"):AddToggle({
-			Default = Logging.GetStatsVisible(),
-			Callback = function(...)
-				Logging.SetStatsVisible(Last(...) == true);
-			end,
-		});
 		Sec:AddLabel("Performance HUD"):AddToggle({
 			Default = NeverloseUI:GetUISetting("HudVisible", false) == true,
 			Callback = function(...)
