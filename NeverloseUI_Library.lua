@@ -405,6 +405,9 @@ NeverloseUI.AnimationSpeed = 1;
 NeverloseUI.AnimationsEnabled = true;
 NeverloseUI.ThemeTransition = 0.35;
 NeverloseUI.StartHidden = true;
+NeverloseUI.DeferShow = true;
+NeverloseUI.SettleTime = 1.5;
+NeverloseUI.LoadMaxWait = 12;
 NeverloseUI.TextGradientEnabled = true;
 NeverloseUI.TextGradientAnimationTime = 0;
 NeverloseUI.TextGradientAccumulator = 0;
@@ -1649,7 +1652,12 @@ function NeverloseUI:CreateMenuIcon(Config)
 		end;
 	end);
 	local ActiveWin = NeverloseUI.ActiveWindow;
-	_setIconVisible(not (MenuIconLib.AutoHide and ActiveWin and ActiveWin.Signal and ActiveWin.Signal:GetValue()));
+	local Hold = ActiveWin ~= nil and ActiveWin.Loading == true;
+	if Hold then
+		ActiveWin._HeldIcons = ActiveWin._HeldIcons or {};
+		table.insert(ActiveWin._HeldIcons, MenuIconLib);
+	end;
+	_setIconVisible(not Hold and not (MenuIconLib.AutoHide and ActiveWin and ActiveWin.Signal and ActiveWin.Signal:GetValue()));
 	return MenuIconLib;
 end;
 if getcustomasset then
@@ -14228,9 +14236,20 @@ function NeverloseUI:CreateWindow(Config)
 		StartHidden = NeverloseUI.StartHidden;
 	end;
 	StartHidden = StartHidden ~= false and Config.ToggleButton ~= false and not GateOn;
+	local DeferShow = Config.DeferShow;
+	if DeferShow == nil then
+		DeferShow = NeverloseUI.DeferShow;
+	end;
+	DeferShow = DeferShow ~= false and not GateOn;
+	local ShowOnReady = not StartHidden;
+	if DeferShow then
+		StartHidden = true;
+	end;
 	local Window = {
 		KeyGateActive = GateOn,
 		StartHidden = StartHidden,
+		Loading = DeferShow,
+		ShowOnReady = ShowOnReady,
 		Logo = Config.Logo,
 		Name = Config.Name,
 		Content = Config.Content,
@@ -20992,6 +21011,10 @@ function NeverloseUI:CreateWindow(Config)
 		if Window.Destroyed or Window.KeyGateActive then
 			return;
 		end;
+		if Window.Loading then
+			Window.ShowOnReady = true;
+			return;
+		end;
 		if Window.Minimizing then
 			if os.clock() - (Window._MinimizeStart or 0) < 1.2 then
 				Window._PendingToggle = true;
@@ -21044,7 +21067,7 @@ function NeverloseUI:CreateWindow(Config)
 			Window._MenuIconSignal = nil;
 		end;
 		if MenuIcon.AutoHide then
-			local Opening = Window.Signal:GetValue() or (not Window.StartHidden and not Window.KeyGateActive and not Window.ConfigSaveWindowState and (os.clock() - (Window._CreatedAt or 0)) < 3);
+			local Opening = Window.Loading or Window.Signal:GetValue() or (not Window.StartHidden and not Window.KeyGateActive and not Window.ConfigSaveWindowState and (os.clock() - (Window._CreatedAt or 0)) < 3);
 			MenuIcon:SetVisible(not Opening);
 			Window._MenuIconSignal = Window.Signal:Connect(function(value)
 				if Window.Destroyed or not Window._MenuIcon then
@@ -21053,7 +21076,7 @@ function NeverloseUI:CreateWindow(Config)
 				Window._MenuIcon:SetVisible(not value);
 			end);
 		else
-			MenuIcon:SetVisible(true);
+			MenuIcon:SetVisible(not Window.Loading);
 		end;
 	end;
 	function Window:Notify(Config)
@@ -24975,6 +24998,10 @@ do
 				if Window.Destroyed then
 					return Window;
 				end;
+				if Window.Loading then
+					Window.ShowOnReady = true;
+					return Window;
+				end;
 				if not Window.Signal:GetValue() then
 					Window:ToggleInterface();
 				end;
@@ -24982,6 +25009,10 @@ do
 			end;
 			function Window:Hide()
 				if Window.Destroyed then
+					return Window;
+				end;
+				if Window.Loading then
+					Window.ShowOnReady = false;
 					return Window;
 				end;
 				if Window.Signal:GetValue() then
@@ -24995,6 +25026,65 @@ do
 			end;
 			function Window:IsVisible()
 				return Window.Signal:GetValue() == true;
+			end;
+			function Window:IsLoading()
+				return Window.Loading == true;
+			end;
+			function Window:OnReady(Callback)
+				if type(Callback) ~= "function" then
+					return Window;
+				end;
+				if Window.Loading then
+					Window._ReadyCallbacks = Window._ReadyCallbacks or {};
+					table.insert(Window._ReadyCallbacks, Callback);
+				else
+					task.spawn(Callback, Window);
+				end;
+				return Window;
+			end;
+			function Window:Ready()
+				if not Window.Loading or Window.Destroyed then
+					return Window;
+				end;
+				Window.Loading = false;
+				if Window._ReleaseSignal then
+					Window._ReleaseSignal();
+					Window._ReleaseSignal = nil;
+				end;
+				if Window.ShowOnReady then
+					Window:Show();
+				end;
+				local Open = Window.Signal:GetValue();
+				local Icon = Window._MenuIcon;
+				if Icon and Icon.SetVisible then
+					if Icon.AutoHide == false then
+						Icon:SetVisible(true);
+					else
+						Icon:SetVisible(not Open);
+					end;
+				end;
+				local Held = Window._HeldIcons;
+				Window._HeldIcons = nil;
+				if Held then
+					for _, HeldIcon in ipairs(Held) do
+						if HeldIcon ~= Icon and HeldIcon.SetVisible then
+							pcall(function()
+								HeldIcon:SetVisible(not (HeldIcon.AutoHide and Open));
+							end);
+						end;
+					end;
+				end;
+				local Callbacks = Window._ReadyCallbacks;
+				Window._ReadyCallbacks = nil;
+				if Callbacks then
+					for _, Callback in ipairs(Callbacks) do
+						task.spawn(Callback, Window);
+					end;
+				end;
+				return Window;
+			end;
+			function Window:Finish()
+				return Window:Ready();
 			end;
 			function Window:GetMenuIcon()
 				return Window._MenuIcon;
@@ -25018,6 +25108,9 @@ do
 			function Window:SetStartHidden(Value)
 				NeverloseUI:SetUISetting("StartHidden", Value ~= false);
 				return Window;
+			end;
+			function Window:EnableGuard(Config)
+				return NeverloseUI:EnableGuard(Config);
 			end;
 		end);
 		pcall(function()
@@ -25057,6 +25150,9 @@ do
 					Shifted = nil;
 				end;
 			end));
+		end);
+		pcall(function()
+			NeverloseUI:_AfterCreateWindow(Window, Config);
 		end);
 		return Window;
 	end;
@@ -25208,11 +25304,890 @@ function NeverloseUI:Notify(Config)
 	end;
 	return NeverloseUI.Notifier.new(Config);
 end;
+do
+	local BaseAddQuery = NeverloseUI.AddQuery;
+	NeverloseUI._BuildStamp = 0;
+	function NeverloseUI:AddQuery(...)
+		NeverloseUI._BuildStamp = os.clock();
+		return BaseAddQuery(self, ...);
+	end;
+end;
+function NeverloseUI:_AfterCreateWindow(Window, Config)
+	if Window.Loading then
+		Window._TabsAdded = 0;
+		local BaseAddTab = Window.AddTab;
+		function Window:AddTab(...)
+			Window._TabsAdded = Window._TabsAdded + 1;
+			NeverloseUI._BuildStamp = os.clock();
+			return BaseAddTab(Window, ...);
+		end;
+		local Signal = Window.Signal;
+		local BaseSetValue = Signal.SetValue;
+		Signal.SetValue = function(Self, Value)
+			if Window.Loading and Value == true then
+				Window.ShowOnReady = true;
+				return;
+			end;
+			return BaseSetValue(Self, Value);
+		end;
+		Window._ReleaseSignal = function()
+			Signal.SetValue = BaseSetValue;
+		end;
+		local Root = Window.Root;
+		local LastActivity = os.clock();
+		local Started = LastActivity;
+		local Connection = nil;
+		if Root then
+			Connection = Root.DescendantAdded:Connect(function()
+				LastActivity = os.clock();
+			end);
+		end;
+		local Settle = tonumber(Config.SettleTime) or NeverloseUI.SettleTime;
+		local MaxWait = tonumber(Config.MaxWait) or NeverloseUI.LoadMaxWait;
+		local Thread = coroutine.running();
+		local function ScriptFinished()
+			if type(Thread) ~= "thread" then
+				return false;
+			end;
+			local Ok, Status = pcall(coroutine.status, Thread);
+			return Ok and Status == "dead";
+		end;
+		task.spawn(function()
+			while Window.Loading and not Window.Destroyed do
+				task.wait(0.1);
+				local Now = os.clock();
+				local Idle = Now - math.max(LastActivity, NeverloseUI._BuildStamp or 0);
+				if Window._TabsAdded > 0 and (Idle >= Settle or (Idle >= 0.25 and ScriptFinished())) then
+					break;
+				end;
+				if Now - Started >= MaxWait then
+					break;
+				end;
+			end;
+			if Connection then
+				Connection:Disconnect();
+			end;
+			Window:Ready();
+		end);
+	end;
+	local GuardConfig = Config.Guard;
+	if GuardConfig ~= nil and GuardConfig ~= false then
+		NeverloseUI:EnableGuard(GuardConfig);
+		if type(GuardConfig) == "table" and GuardConfig.ShowSettings == true then
+			pcall(function()
+				NeverloseUI:BuildGuardSettings(Window);
+			end);
+		end;
+	end;
+end;
+function NeverloseUI:SetDeferShow(Value)
+	NeverloseUI.DeferShow = Value ~= false;
+	return NeverloseUI;
+end;
+do
+	local Guard = {
+		Enabled = false,
+		Paused = 0,
+		Grace = 0,
+		Triggered = false,
+		Scanning = false,
+		Strikes = 0,
+		Scans = 0,
+		Generation = 0,
+		History = {},
+		Remotes = {},
+		Allowed = {},
+		Trusted = { Types = {}, Namecall = nil },
+		Config = {},
+		Report = nil,
+		Actions = {},
+	};
+	NeverloseUI.Guard = Guard;
+	local Players = game:GetService("Players");
+	local TeleportService = game:GetService("TeleportService");
+	local HttpService = game:GetService("HttpService");
+	local function Env(Name)
+		local Ok, Value = pcall(function()
+			if getgenv then
+				return getgenv()[Name];
+			end;
+			return nil;
+		end);
+		if Ok then
+			return Value;
+		end;
+		return nil;
+	end;
+	local Refs = {
+		IsC = Env("iscclosure"),
+		IsL = Env("islclosure"),
+		IsExec = Env("isexecutorclosure") or Env("is_synapse_function") or Env("isourclosure") or Env("checkclosure"),
+		GetMeta = Env("getrawmetatable"),
+	};
+	local function Lower(Text)
+		return string.lower(tostring(Text));
+	end;
+	local function IsLua(Fn)
+		if Refs.IsL then
+			local Ok, Value = pcall(Refs.IsL, Fn);
+			if Ok and type(Value) == "boolean" then
+				return Value;
+			end;
+		end;
+		if Refs.IsC then
+			local Ok, Value = pcall(Refs.IsC, Fn);
+			if Ok and type(Value) == "boolean" then
+				return not Value;
+			end;
+		end;
+		return nil;
+	end;
+	local Defaults = {
+		Enabled = true,
+		Action = "Random",
+		Actions = { "Kick", "ServerHop", "Rejoin" },
+		Sensitivity = "Balanced",
+		Threshold = nil,
+		DryRun = false,
+		Strikes = 1,
+		Interval = 25,
+		StartDelay = 3,
+		Grace = 0.75,
+		CanaryWait = 0.4,
+		Delay = { Min = 0, Max = 4 },
+		KickMessage = "Unauthorized script capture detected.",
+		Notify = true,
+		Repeatable = false,
+		ShowSettings = false,
+		OnDetect = nil,
+		Custom = nil,
+		Checks = { Types = true, Namecall = true, Canary = true, HttpCanary = true, Signatures = true, Markers = true },
+		Signatures = { "gui detection", "guidetection", "http spy", "httpspy" },
+		Markers = { "HttpSpy", "HTTPSpy" },
+		IgnoreGuis = {},
+	};
+	local function Fill(Target, Source)
+		for Key, Value in next , Source do
+			if Target[Key] == nil then
+				if type(Value) == "table" then
+					local Copy = {};
+					for SubKey, SubValue in next , Value do
+						Copy[SubKey] = SubValue;
+					end;
+					Target[Key] = Copy;
+				else
+					Target[Key] = Value;
+				end;
+			elseif type(Value) == "table" and type(Target[Key]) == "table" and #Value == 0 then
+				Fill(Target[Key], Value);
+			end;
+		end;
+		return Target;
+	end;
+	local function Normalize(User)
+		if type(User) == "string" then
+			User = { Action = User };
+		elseif type(User) == "function" then
+			User = { Action = "Custom", Custom = User };
+		elseif type(User) ~= "table" then
+			User = {};
+		end;
+		local Config = {};
+		for Key, Value in next , User do
+			Config[Key] = Value;
+		end;
+		if type(Config.Checks) == "table" then
+			local Copy = {};
+			for Key, Value in next , Config.Checks do
+				Copy[Key] = Value;
+			end;
+			Config.Checks = Copy;
+		end;
+		if type(Config.Delay) == "number" then
+			Config.Delay = { Min = Config.Delay, Max = Config.Delay };
+		end;
+		return Fill(Config, Defaults);
+	end;
+	Guard.Config = Normalize({});
+	local Targets = {
+		{ Name = "loadstring", Weight = 40, Get = function()
+			return Env("loadstring");
+		end },
+		{ Name = "HttpGet", Weight = 40, Get = function()
+			return game.HttpGet;
+		end },
+		{ Name = "request", Weight = 25, Get = function()
+			return Env("request") or Env("http_request");
+		end },
+		{ Name = "clipboard", Weight = 15, Get = function()
+			return Env("setclipboard") or Env("toclipboard");
+		end },
+		{ Name = "writefile", Weight = 15, Get = function()
+			return Env("writefile");
+		end },
+	};
+	local ControlNames = { "getgenv", "getrawmetatable", "setreadonly", "isreadonly", "checkcaller", "identifyexecutor", "newcclosure", "hookfunction", "readfile", "isfile", "makefolder", "getnamecallmethod", "cloneref", "gethui" };
+	local function TypesReliable()
+		if not Refs.IsC and not Refs.IsL then
+			return false;
+		end;
+		local Total, LuaCount = 0, 0;
+		for _, Name in ipairs(ControlNames) do
+			local Fn = Env(Name);
+			if type(Fn) == "function" then
+				local Lua = IsLua(Fn);
+				if Lua ~= nil then
+					Total = Total + 1;
+					if Lua then
+						LuaCount = LuaCount + 1;
+					end;
+				end;
+			end;
+		end;
+		if Total < 3 then
+			return false;
+		end;
+		return LuaCount / Total < 0.4;
+	end;
+	local function NamecallState()
+		if not Refs.GetMeta then
+			return nil;
+		end;
+		local Ok, Meta = pcall(Refs.GetMeta, game);
+		if not Ok or type(Meta) ~= "table" then
+			return nil;
+		end;
+		local Fn = rawget(Meta, "__namecall");
+		if type(Fn) ~= "function" then
+			return nil;
+		end;
+		local State = { Fn = Fn, Lua = IsLua(Fn), Exec = nil, Suspicious = false, Reason = nil };
+		if State.Lua == true then
+			State.Suspicious = true;
+			State.Reason = "__namecall is a Lua function";
+		elseif Refs.IsExec then
+			local ControlOk, Control = pcall(Refs.IsExec, game.GetService);
+			if ControlOk and Control == false then
+				local Ok2, Value = pcall(Refs.IsExec, Fn);
+				if Ok2 and type(Value) == "boolean" then
+					State.Exec = Value;
+					if Value then
+						State.Suspicious = true;
+						State.Reason = "__namecall was replaced by executor code";
+					end;
+				end;
+			end;
+		end;
+		return State;
+	end;
+	local function RandomToken()
+		local Pool = "abcdefghijklmnopqrstuvwxyz0123456789";
+		local Parts = { "nl" };
+		for _ = 1, 8 do
+			local Index = math.random(1, #Pool);
+			Parts[#Parts + 1] = string.sub(Pool, Index, Index);
+		end;
+		return table.concat(Parts);
+	end;
+	local function Canary(Config)
+		local Token = RandomToken();
+		local Pool = "abcdefghijklmnopqrstuvwxyz0123456789";
+		local Parts = { "nl_" };
+		for _ = 1, 4 do
+			local Index = math.random(1, #Pool);
+			Parts[#Parts + 1] = string.sub(Pool, Index, Index);
+		end;
+		local UrlToken = table.concat(Parts);
+		local Load = Env("loadstring");
+		if type(Load) == "function" then
+			pcall(Load, "--" .. Token .. "\nreturn nil");
+		end;
+		if Config.Checks.HttpCanary then
+			task.spawn(function()
+				pcall(function()
+					return game:HttpGet("http://127.0.0.1:1/" .. UrlToken);
+				end);
+			end);
+		else
+			UrlToken = nil;
+		end;
+		return Token, UrlToken;
+	end;
+	local function Containers()
+		local List = {};
+		local function Push(Value)
+			if typeof(Value) ~= "Instance" then
+				return;
+			end;
+			for _, Existing in ipairs(List) do
+				if Existing == Value then
+					return;
+				end;
+			end;
+			List[#List + 1] = Value;
+		end;
+		pcall(function()
+			Push(game:GetService("CoreGui"));
+		end);
+		local Hidden = Env("gethui");
+		if type(Hidden) == "function" then
+			pcall(function()
+				Push(Hidden());
+			end);
+		end;
+		pcall(function()
+			local Player = Players.LocalPlayer;
+			Push(Player and Player:FindFirstChildOfClass("PlayerGui"));
+		end);
+		return List;
+	end;
+	local function ScanGui(Token, UrlToken, Signatures, Ignore)
+		local Result = {};
+		local Visited = 0;
+		for _, Container in ipairs(Containers()) do
+			local Ok, Children = pcall(function()
+				return Container:GetChildren();
+			end);
+			if Ok then
+				for _, Child in ipairs(Children) do
+					if Child ~= NeverloseUI.ScreenGui and not Ignore[Child.Name] then
+						local ChildName = Lower(Child.Name);
+						for _, Signature in ipairs(Signatures) do
+							if not Result.Signature and string.find(ChildName, Signature, 1, true) then
+								Result.Signature = "GUI named " .. tostring(Child.Name);
+							end;
+						end;
+						local DescendantsOk, Descendants = pcall(function()
+							return Child:GetDescendants();
+						end);
+						if DescendantsOk then
+							for _, Object in ipairs(Descendants) do
+								local Class = Object.ClassName;
+								if Class == "TextLabel" or Class == "TextButton" or Class == "TextBox" then
+									local Text = Object.Text;
+									if Text ~= "" then
+										if not Result.Token and ((Token and string.find(Text, Token, 1, true)) or (UrlToken and string.find(Text, UrlToken, 1, true))) then
+											Result.Token = tostring(Child.Name);
+										end;
+										if not Result.Signature and #Signatures > 0 then
+											local Lowered = Lower(Text);
+											for _, Signature in ipairs(Signatures) do
+												if string.find(Lowered, Signature, 1, true) then
+													Result.Signature = "text \"" .. string.sub(Text, 1, 40) .. "\"";
+													break;
+												end;
+											end;
+										end;
+									end;
+								end;
+								Visited = Visited + 1;
+								if Visited % 600 == 0 then
+									task.wait();
+								end;
+							end;
+						end;
+					end;
+				end;
+			end;
+		end;
+		return Result;
+	end;
+	function Guard:IsDetected(Report)
+		local Config = Guard.Config;
+		if tonumber(Config.Threshold) then
+			return Report.Score >= tonumber(Config.Threshold);
+		end;
+		local Mode = Lower(Config.Sensitivity);
+		if Mode == "lenient" then
+			return Report.Definitive;
+		elseif Mode == "strict" then
+			return Report.Definitive or Report.Score >= 35;
+		end;
+		return Report.Definitive or (Report.Score >= 60 and Report.Categories.Types == true and Report.Categories.Namecall == true);
+	end;
+	function Guard:Scan(Silent)
+		if Guard.Scanning then
+			return Guard.Report;
+		end;
+		Guard.Scanning = true;
+		local Generation = Guard.Generation;
+		local Config = Guard.Config;
+		local Report = { Score = 0, Definitive = false, Categories = {}, Findings = {}, Time = os.clock() };
+		local function Add(Category, Weight, Reason, Definitive)
+			Report.Score = Report.Score + Weight;
+			Report.Categories[Category] = true;
+			if Definitive then
+				Report.Definitive = true;
+			end;
+			Report.Findings[#Report.Findings + 1] = { Category = Category, Weight = Weight, Reason = Reason };
+		end;
+		local Checks = Config.Checks;
+		local Allowed = Guard.Allowed;
+		pcall(function()
+			if Checks.Types and not Allowed.Types and TypesReliable() then
+				for _, Target in ipairs(Targets) do
+					local Ok, Fn = pcall(Target.Get);
+					if Ok and type(Fn) == "function" then
+						local Lua = IsLua(Fn);
+						local Trusted = Guard.Trusted.Types[Target.Name];
+						local Hit = false;
+						if Trusted then
+							Hit = Trusted.Fn ~= Fn or Trusted.Lua ~= Lua;
+						else
+							Hit = Lua == true;
+						end;
+						if Hit then
+							Add("Types", Target.Weight, Target.Name .. " has been hooked or replaced", false);
+						end;
+					end;
+				end;
+			end;
+			if Checks.Namecall and not Allowed.Namecall then
+				local State = NamecallState();
+				if State then
+					local Trusted = Guard.Trusted.Namecall;
+					local Hit = false;
+					if Trusted then
+						Hit = Trusted.Fn ~= State.Fn or Trusted.Lua ~= State.Lua or Trusted.Exec ~= State.Exec;
+					else
+						Hit = State.Suspicious;
+					end;
+					if Hit then
+						Add("Namecall", 35, State.Reason or "__namecall changed", false);
+					end;
+				end;
+			end;
+			if Checks.Markers and not Allowed.Markers then
+				for _, Name in ipairs(Config.Markers) do
+					if Env(Name) ~= nil then
+						Add("Marker", 100, "Global " .. tostring(Name) .. " is present", true);
+					end;
+				end;
+			end;
+			local WantCanary = Checks.Canary and not Allowed.Canary;
+			local WantSignatures = Checks.Signatures and not Allowed.Signatures;
+			if WantCanary or WantSignatures then
+				local Token, UrlToken = nil, nil;
+				if WantCanary then
+					Token, UrlToken = Canary(Config);
+					task.wait(tonumber(Config.CanaryWait) or 0.4);
+				end;
+				local Signatures = {};
+				if WantSignatures then
+					for _, Signature in ipairs(Config.Signatures) do
+						Signatures[#Signatures + 1] = Lower(Signature);
+					end;
+				end;
+				local Ignore = {};
+				for _, Name in ipairs(Config.IgnoreGuis) do
+					Ignore[Name] = true;
+				end;
+				local Found = ScanGui(Token, UrlToken, Signatures, Ignore);
+				if Found.Token then
+					Add("Canary", 100, "A captured test input appeared in GUI " .. Found.Token, true);
+				end;
+				if Found.Signature then
+					Add("Signature", 100, "Known logger signature: " .. Found.Signature, true);
+				end;
+			end;
+		end);
+		Guard.Scanning = false;
+		if Generation ~= Guard.Generation then
+			return Report;
+		end;
+		Guard.Report = Report;
+		Guard.Scans = Guard.Scans + 1;
+		if Silent or Guard.Paused > 0 or os.clock() < Guard.Grace then
+			return Report;
+		end;
+		if Guard:IsDetected(Report) then
+			Guard.Strikes = Guard.Strikes + 1;
+			if Guard.Strikes >= (tonumber(Config.Strikes) or 1) then
+				Guard:Trigger(Report);
+			end;
+		else
+			Guard.Strikes = 0;
+		end;
+		return Report;
+	end;
+	function Guard:PickAction()
+		local Action = Guard.Config.Action;
+		if type(Action) == "function" then
+			return Action;
+		end;
+		if type(Action) == "string" and Lower(Action) == "random" then
+			local Pool = Guard.Config.Actions;
+			if type(Pool) ~= "table" or #Pool == 0 then
+				Pool = { "Kick", "ServerHop", "Rejoin" };
+			end;
+			return Pool[math.random(1, #Pool)];
+		end;
+		return Action;
+	end;
+	function Guard:Run(Action, Info)
+		if type(Action) == "function" then
+			pcall(Action, Info);
+			return;
+		end;
+		local Handler = Guard.Actions[Lower(Action)];
+		if Handler then
+			pcall(Handler, Info);
+		end;
+	end;
+	function Guard:Trigger(Report)
+		local Config = Guard.Config;
+		if Guard.Triggered and not Config.Repeatable then
+			return;
+		end;
+		local Info = {
+			Score = Report.Score,
+			Definitive = Report.Definitive,
+			Findings = Report.Findings,
+			Time = os.clock(),
+			DryRun = Config.DryRun == true,
+		};
+		Info.Action = Guard:PickAction();
+		if type(Config.OnDetect) == "function" then
+			local Ok, Result = pcall(Config.OnDetect, Info);
+			if Ok and Result == false then
+				return;
+			end;
+			if Ok and (type(Result) == "string" or type(Result) == "function") then
+				Info.Action = Result;
+			end;
+		end;
+		Guard.Triggered = true;
+		Guard.History[#Guard.History + 1] = Info;
+		if Config.Notify ~= false then
+			local First = Info.Findings[1];
+			pcall(function()
+				NeverloseUI.Notifier.new({
+					Title = Info.DryRun and "Protection (dry run)" or "Protection",
+					Content = First and First.Reason or "Unauthorized capture detected",
+					Duration = 6,
+				});
+			end);
+		end;
+		if Info.DryRun then
+			return;
+		end;
+		local Range = Config.Delay;
+		local Low = tonumber(Range.Min) or 0;
+		local High = math.max(tonumber(Range.Max) or Low, Low);
+		task.delay(Low + (High - Low) * math.random(), function()
+			Guard:Run(Info.Action, Info);
+		end);
+	end;
+	Guard.Actions.kick = function()
+		local Player = Players.LocalPlayer;
+		if Player then
+			Player:Kick(tostring(Guard.Config.KickMessage));
+		end;
+	end;
+	Guard.Actions.rejoin = function()
+		local Player = Players.LocalPlayer;
+		if #Players:GetPlayers() <= 1 then
+			TeleportService:Teleport(game.PlaceId, Player);
+		else
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, Player);
+		end;
+	end;
+	Guard.Actions.serverhop = function()
+		local Player = Players.LocalPlayer;
+		local Candidates = {};
+		local Ok, Data = pcall(function()
+			local Raw = game:HttpGet("https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100");
+			return HttpService:JSONDecode(Raw);
+		end);
+		if Ok and type(Data) == "table" and type(Data.data) == "table" then
+			for _, Server in ipairs(Data.data) do
+				if type(Server) == "table" and Server.id ~= game.JobId and tonumber(Server.playing) and tonumber(Server.maxPlayers) and Server.playing < Server.maxPlayers then
+					Candidates[#Candidates + 1] = Server.id;
+				end;
+			end;
+		end;
+		if #Candidates > 0 then
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, Candidates[math.random(1, #Candidates)], Player);
+		else
+			TeleportService:Teleport(game.PlaceId, Player);
+		end;
+	end;
+	Guard.Actions.unload = function()
+		Guard:Stop();
+		NeverloseUI.UnloadEnabled = true;
+		NeverloseUI:Unload();
+	end;
+	Guard.Actions.notify = function() end;
+	Guard.Actions.custom = function(Info)
+		if type(Guard.Config.Custom) == "function" then
+			Guard.Config.Custom(Info);
+		end;
+	end;
+	function Guard:Start(User)
+		Guard.Generation = Guard.Generation + 1;
+		local Generation = Guard.Generation;
+		Guard.Config = Normalize(User);
+		Guard.Enabled = Guard.Config.Enabled ~= false;
+		Guard.Triggered = false;
+		Guard.Strikes = 0;
+		if not Guard.Enabled then
+			return Guard;
+		end;
+		task.spawn(function()
+			task.wait(tonumber(Guard.Config.StartDelay) or 0);
+			while Guard.Enabled and Generation == Guard.Generation do
+				if Guard.Paused <= 0 and os.clock() >= Guard.Grace and not (Guard.Triggered and not Guard.Config.Repeatable) then
+					pcall(Guard.Scan, Guard);
+				end;
+				local Interval = math.max(tonumber(Guard.Config.Interval) or 25, 1);
+				task.wait(Interval * (0.8 + math.random() * 0.4));
+			end;
+		end);
+		return Guard;
+	end;
+	function Guard:Stop()
+		Guard.Enabled = false;
+		Guard.Generation = Guard.Generation + 1;
+		return Guard;
+	end;
+	function Guard:Pause()
+		Guard.Paused = Guard.Paused + 1;
+		return Guard;
+	end;
+	function Guard:Resume()
+		Guard.Paused = math.max(Guard.Paused - 1, 0);
+		Guard.Grace = os.clock() + (tonumber(Guard.Config.Grace) or 0.75);
+		return Guard;
+	end;
+	function Guard:Trust(Callback, ...)
+		Guard:Pause();
+		local Results = table.pack(pcall(Callback, ...));
+		Guard:Resume();
+		if not Results[1] then
+			error(Results[2], 0);
+		end;
+		return table.unpack(Results, 2, Results.n);
+	end;
+	function Guard:Allow(Check, State)
+		Guard.Allowed[tostring(Check)] = State ~= false;
+		return Guard;
+	end;
+	function Guard:TrustHooks()
+		local Trusted = { Types = {}, Namecall = nil };
+		for _, Target in ipairs(Targets) do
+			local Ok, Fn = pcall(Target.Get);
+			if Ok and type(Fn) == "function" then
+				Trusted.Types[Target.Name] = { Fn = Fn, Lua = IsLua(Fn) };
+			end;
+		end;
+		local State = NamecallState();
+		if State then
+			Trusted.Namecall = { Fn = State.Fn, Lua = State.Lua, Exec = State.Exec };
+		end;
+		Guard.Trusted = Trusted;
+		Guard.Strikes = 0;
+		return Guard;
+	end;
+	function Guard:Reset()
+		Guard.Triggered = false;
+		Guard.Strikes = 0;
+		return Guard;
+	end;
+	function Guard:AddAction(Name, Callback)
+		if type(Callback) == "function" then
+			Guard.Actions[Lower(Name)] = Callback;
+		end;
+		return Guard;
+	end;
+	local function ResolveRemote(Remote)
+		if typeof(Remote) == "Instance" then
+			return Remote;
+		end;
+		if type(Remote) ~= "string" then
+			return nil;
+		end;
+		local Current = game;
+		for Part in string.gmatch(Remote, "[^%./]+") do
+			local Child = Current:FindFirstChild(Part);
+			if not Child and Current == game then
+				local Ok, Service = pcall(function()
+					return game:GetService(Part);
+				end);
+				Child = Ok and Service or nil;
+			end;
+			if not Child then
+				return nil;
+			end;
+			Current = Child;
+		end;
+		if Current == game then
+			return nil;
+		end;
+		return Current;
+	end;
+	function NeverloseUI:EnableGuard(Config)
+		return Guard:Start(Config);
+	end;
+	function NeverloseUI:DisableGuard()
+		return Guard:Stop();
+	end;
+	function NeverloseUI:GuardScan(Silent)
+		return Guard:Scan(Silent == true);
+	end;
+	function NeverloseUI:GuardTrust(Callback, ...)
+		return Guard:Trust(Callback, ...);
+	end;
+	function NeverloseUI:GuardPause()
+		return Guard:Pause();
+	end;
+	function NeverloseUI:GuardResume()
+		return Guard:Resume();
+	end;
+	function NeverloseUI:GuardAllow(Check, State)
+		return Guard:Allow(Check, State);
+	end;
+	function NeverloseUI:GuardTrustHooks()
+		return Guard:TrustHooks();
+	end;
+	function NeverloseUI:GuardReset()
+		return Guard:Reset();
+	end;
+	function NeverloseUI:GuardAddAction(Name, Callback)
+		return Guard:AddAction(Name, Callback);
+	end;
+	function NeverloseUI:GuardOnDetect(Callback)
+		Guard.Config.OnDetect = Callback;
+		return Guard;
+	end;
+	function NeverloseUI:GuardStatus()
+		local Report = Guard.Report;
+		return {
+			Enabled = Guard.Enabled,
+			Paused = Guard.Paused > 0,
+			Triggered = Guard.Triggered,
+			DryRun = Guard.Config.DryRun == true,
+			Scans = Guard.Scans,
+			Strikes = Guard.Strikes,
+			Score = Report and Report.Score or 0,
+			Findings = Report and Report.Findings or {},
+			History = Guard.History,
+		};
+	end;
+	function NeverloseUI:GuardAllowRemote(Remote)
+		local Resolved = ResolveRemote(Remote);
+		if Resolved then
+			Guard.Remotes[Resolved] = true;
+		end;
+		return Resolved ~= nil;
+	end;
+	function NeverloseUI:IsRemoteAllowed(Remote)
+		local Resolved = ResolveRemote(Remote);
+		return Resolved ~= nil and Guard.Remotes[Resolved] == true;
+	end;
+	function NeverloseUI:Remote(Remote, Options)
+		Options = type(Options) == "table" and Options or {};
+		local Handle = { Cooldown = tonumber(Options.Cooldown) or 0, Last = 0, Calls = 0 };
+		function Handle:GetRemote()
+			return ResolveRemote(Remote);
+		end;
+		function Handle:Allow()
+			NeverloseUI:GuardAllowRemote(Remote);
+			return Handle;
+		end;
+		function Handle:Fire(...)
+			local Now = os.clock();
+			if Handle.Cooldown > 0 and Now - Handle.Last < Handle.Cooldown then
+				return false;
+			end;
+			local Resolved = ResolveRemote(Remote);
+			if not Resolved then
+				return false;
+			end;
+			Handle.Last = Now;
+			Handle.Calls = Handle.Calls + 1;
+			local Args = table.pack(...);
+			local Ok = pcall(Guard.Trust, Guard, function()
+				if Resolved:IsA("RemoteEvent") or Resolved:IsA("UnreliableRemoteEvent") then
+					Resolved:FireServer(table.unpack(Args, 1, Args.n));
+				elseif Resolved:IsA("BindableEvent") then
+					Resolved:Fire(table.unpack(Args, 1, Args.n));
+				else
+					error("not an event");
+				end;
+			end);
+			return Ok;
+		end;
+		function Handle:Invoke(...)
+			local Resolved = ResolveRemote(Remote);
+			if not Resolved or not Resolved:IsA("RemoteFunction") then
+				return false;
+			end;
+			Handle.Calls = Handle.Calls + 1;
+			local Args = table.pack(...);
+			local Results = table.pack(pcall(Guard.Trust, Guard, function()
+				return Resolved:InvokeServer(table.unpack(Args, 1, Args.n));
+			end));
+			return table.unpack(Results, 1, Results.n);
+		end;
+		return Handle;
+	end;
+	function NeverloseUI:FireRemote(Remote, ...)
+		return NeverloseUI:Remote(Remote):Fire(...);
+	end;
+	function NeverloseUI:InvokeRemote(Remote, ...)
+		return NeverloseUI:Remote(Remote):Invoke(...);
+	end;
+	function NeverloseUI:BuildGuardSettings(Window)
+		local Section = Window:GetSettingsSection("Protection", { Icon = "lucide:shield-check" });
+		local StatusElement = Section:AddStatus({ Name = "Status", Text = "Idle", Type = "Neutral" });
+		local function Last(...)
+			return (select(select("#", ...), ...));
+		end;
+		local function Refresh()
+			local Text, Kind = "Off", "Neutral";
+			if Guard.Triggered then
+				Text, Kind = "Triggered", "Error";
+			elseif Guard.Enabled and Guard.Config.DryRun then
+				Text, Kind = "Dry run", "Warning";
+			elseif Guard.Enabled then
+				Text, Kind = "Active", "Success";
+			end;
+			StatusElement:SetStatus(Text, Kind);
+		end;
+		Section:AddButton({
+			Name = "Run Scan",
+			Icon = "lucide:radar",
+			Callback = function()
+				task.spawn(function()
+					local Report = Guard:Scan(true);
+					NeverloseUI.Notifier.new({
+						Title = "Protection scan",
+						Content = Report and (tostring(#Report.Findings) .. " finding(s), score " .. tostring(Report.Score)) or "No result",
+						Duration = 4,
+					});
+					Refresh();
+				end);
+			end,
+		});
+		Section:AddLabel("Dry Run"):AddToggle({
+			Default = Guard.Config.DryRun == true,
+			Callback = function(...)
+				Guard.Config.DryRun = Last(...) == true;
+				Refresh();
+			end,
+		});
+		Refresh();
+		return Section;
+	end;
+end;
 function NeverloseUI:Unload()
 	if not NeverloseUI.UnloadEnabled then
 		return;
 	end;
 	NeverloseUI.ScreenGui:Destroy();
+	if NeverloseUI.Guard then
+		NeverloseUI.Guard:Stop();
+	end;
 	for i,v in next , NeverloseUI.GlobalSignals do
 		pcall(v.Disconnect,v)
 	end;
